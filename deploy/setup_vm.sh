@@ -14,6 +14,7 @@ systemctl enable --now apache2 mysql
 echo "==> 2. Buat database db_mahasiswa + user aplikasi"
 mysql < database/schema.sql
 mysql < database/create_user.sql
+for f in database/migrations/*.sql; do mysql < "$f"; done
 
 echo "==> 3. Isi 100.000 data mahasiswa"
 php database/seed.php 100000

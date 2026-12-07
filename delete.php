@@ -6,10 +6,7 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
 }
 csrf_check();
 
-$stmt = db()->prepare('DELETE FROM mahasiswa WHERE id = ?');
-$stmt->execute([(int) ($_POST['id'] ?? 0)]);
+$deleted = q('DELETE FROM mahasiswa WHERE id = ?', [(int) ($_POST['id'] ?? 0)])->rowCount();
 
-flash($stmt->rowCount() ? 'Data berhasil dihapus.' : 'Data tidak ditemukan.', $stmt->rowCount() ? 'success' : 'danger');
-// Kembali ke halaman/filter sebelumnya (hanya path di host yang sama)
-$ref = parse_url($_SERVER['HTTP_REFERER'] ?? '');
-redirect(isset($ref['path']) ? $ref['path'] . (isset($ref['query']) ? '?' . $ref['query'] : '') : 'index.php');
+flash($deleted ? 'Data berhasil dihapus.' : 'Data tidak ditemukan.', $deleted ? 'success' : 'danger');
+redirect_back();
