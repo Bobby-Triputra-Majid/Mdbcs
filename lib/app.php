@@ -63,14 +63,16 @@ function q(string $sql, array $params = []): PDOStatement
     return $stmt;
 }
 
-function log_query(string $sql, array $params, float $ms, int $rows): void
+// $asPage / $asMode dipakai uji banding di Monitor Log agar hasilnya tercatat
+// dengan nama halaman 'benchmark' dan mode ON/OFF sesuai cara query dijalankan.
+function log_query(string $sql, array $params, float $ms, int $rows, ?string $asPage = null, ?string $asMode = null): void
 {
     global $QUERY_STATS;
     $QUERY_STATS['count']++;
     $QUERY_STATS['ms'] += $ms;
 
-    $page = basename($_SERVER['SCRIPT_NAME'] ?? 'cli');
-    if (PHP_SAPI === 'cli' || $page === 'monitor.php') {
+    $page = $asPage ?? basename($_SERVER['SCRIPT_NAME'] ?? 'cli');
+    if (PHP_SAPI === 'cli' || in_array($page, ['monitor.php', 'monitor_api.php'], true)) {
         return; // query milik halaman monitor sendiri tidak dicatat
     }
     try {
@@ -82,7 +84,7 @@ function log_query(string $sql, array $params, float $ms, int $rows): void
                 substr(json_encode($params, JSON_UNESCAPED_UNICODE), 0, 255),
                 round($ms, 2),
                 $rows,
-                index_on() ? 'ON' : 'OFF',
+                $asMode ?? (index_on() ? 'ON' : 'OFF'),
                 client_ip(),
             ]);
         if (mt_rand(1, 200) === 1) { // sesekali buang log lama, simpan 5.000 terakhir

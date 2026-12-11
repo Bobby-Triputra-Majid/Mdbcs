@@ -1,164 +1,251 @@
 <?php
+// Monitor Log interaktif: semua data dimuat lewat monitor_api.php (fetch/JSON),
+// jadi filter, pencarian, grafik, live refresh dan uji banding berjalan tanpa reload halaman.
 require __DIR__ . '/lib/app.php';
-
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    csrf_check();
-    db()->exec('TRUNCATE TABLE query_log');
-    flash('Log query dikosongkan.');
-    redirect('monitor.php');
-}
-
-$filter  = $_GET['f'] ?? 'semua';
-$halaman = $_GET['halaman'] ?? '';
-
-try {
-    $where  = [];
-    $params = [];
-    if ($filter === 'lambat') {
-        $where[] = 'durasi_ms >= ' . SLOW_MS;
-    } elseif (in_array($filter, ['ON', 'OFF'], true)) {
-        $where[]  = 'mode_index = ?';
-        $params[] = $filter;
-    }
-    if ($halaman !== '') {
-        $where[]  = 'halaman = ?';
-        $params[] = $halaman;
-    }
-    $whereSql = $where ? 'WHERE ' . implode(' AND ', $where) : '';
-
-    $sum = q('SELECT COUNT(*) total, COALESCE(AVG(durasi_ms),0) avg_ms, COALESCE(MAX(durasi_ms),0) max_ms,
-                     SUM(durasi_ms >= ' . SLOW_MS . ') lambat FROM query_log')->fetch();
-    $byMode = q('SELECT mode_index, COUNT(*) n, AVG(durasi_ms) avg_ms, MAX(durasi_ms) max_ms
-                 FROM query_log GROUP BY mode_index')->fetchAll(PDO::FETCH_UNIQUE);
-    $byPage = q('SELECT halaman, COUNT(*) n,
-                        AVG(CASE WHEN mode_index = \'ON\'  THEN durasi_ms END) avg_on,
-                        AVG(CASE WHEN mode_index = \'OFF\' THEN durasi_ms END) avg_off,
-                        MAX(durasi_ms) max_ms
-                 FROM query_log GROUP BY halaman ORDER BY max_ms DESC')->fetchAll();
-    $logs = q("SELECT * FROM query_log $whereSql ORDER BY id DESC LIMIT 100", $params)->fetchAll();
-    $ready = true;
-} catch (PDOException $e) {
-    $ready = false;
-}
-
-$ms  = fn($v) => $v === null ? '–' : number_format((float) $v, 2) . ' ms';
-$url = fn(array $p) => '?' . http_build_query(array_merge(['f' => $filter, 'halaman' => $halaman], $p));
 
 $title = 'Monitor Log';
 require __DIR__ . '/partials/header.php';
 ?>
-<div class="d-flex flex-wrap justify-content-between align-items-end gap-3 mb-3">
-  <div>
-    <h3 class="page-title">Monitor <span class="grad-text">Log Query</span></h3>
-    <div class="text-secondary small mt-1">Setiap query website dicatat: halaman, SQL, durasi, jumlah baris, mode index, dan IP pengunjung.</div>
-  </div>
-  <div class="d-flex gap-2 align-items-center">
-    <label class="btn btn-glass mb-0"><input type="checkbox" id="auto" class="form-check-input me-1"> Auto refresh 5 dtk</label>
-    <form method="post" class="m-0" onsubmit="return confirm('Kosongkan semua log?')">
-      <input type="hidden" name="csrf" value="<?= csrf_token() ?>">
-      <button class="btn btn-warm">Kosongkan Log</button>
-    </form>
-  </div>
-</div>
+<style>
+  .mon-banner {
+    position: relative; overflow: hidden; color: #fff; border-radius: 22px; padding: 22px 24px;
+    background: linear-gradient(125deg, rgba(76, 29, 149, .96), rgba(124, 58, 237, .9));
+    box-shadow: 0 18px 40px rgba(76, 29, 149, .22);
+  }
+  .mon-banner::after { content: ""; position: absolute; right: -60px; top: -90px; width: 280px; height: 280px; border-radius: 50%;
+                       background: radial-gradient(circle, rgba(255,255,255,.22), transparent 70%); pointer-events: none; }
+  .mon-banner h3 { font-weight: 800; letter-spacing: -.03em; margin: 0; }
+  .mon-banner .sub { color: rgba(255,255,255,.78); font-size: .88rem; }
+  .glass-dark { background: rgba(255,255,255,.12); border: 1px solid rgba(255,255,255,.22); border-radius: 14px;
+                backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
+  .mon-banner .btn-ghost { color: #fff; background: rgba(255,255,255,.12); border: 1px solid rgba(255,255,255,.25); border-radius: 12px; font-weight: 600; }
+  .mon-banner .btn-ghost:hover { background: rgba(255,255,255,.22); color: #fff; }
+  .mon-banner .btn-light-solid { background: #fff; color: var(--purple-700); border: 0; border-radius: 12px; font-weight: 700; }
+  .mon-banner .btn-light-solid:hover { background: var(--purple-50); }
+  .mon-banner .form-select { background-color: rgba(255,255,255,.14); color: #fff; border-color: rgba(255,255,255,.25); padding: .35rem 2rem .35rem .7rem; }
+  .mon-banner .form-select option { color: var(--ink); }
+  .live-dot { width: 8px; height: 8px; border-radius: 50%; background: rgba(255,255,255,.5); display: inline-block; }
+  .live-dot.on { background: #86efac; box-shadow: 0 0 0 0 rgba(134,239,172,.6); animation: ping 1.6s infinite; }
+  @keyframes ping { 70% { box-shadow: 0 0 0 8px rgba(134,239,172,0); } 100% { box-shadow: 0 0 0 0 rgba(134,239,172,0); } }
+  .form-switch .form-check-input { width: 2.4em; height: 1.3em; cursor: pointer; }
+  .form-switch .form-check-input:checked { background-color: #86efac; border-color: #86efac; }
 
-<?php if (!$ready): ?>
-  <div class="glass p-4">Tabel <code>query_log</code> belum ada. Jalankan <code>database/migrations/001_query_log.sql</code> (di VM: <code>sudo bash deploy/update.sh</code>).</div>
-<?php else: ?>
+  .kpi { padding: 16px 18px; height: 100%; }
+  .kpi .stat-value { font-size: 1.55rem; }
+  .kpi .hint { font-size: .74rem; color: var(--muted); }
+  .kpi-accent { border-left: 3px solid var(--on) !important; }
+  .kpi-warm   { border-left: 3px solid var(--off) !important; }
 
-<div class="row g-3 mb-3">
-  <div class="col-6 col-lg-3"><div class="glass stat-card"><div class="stat-label">Total Query</div><div class="stat-value grad-text"><?= number_format((int) $sum['total'], 0, ',', '.') ?></div></div></div>
-  <div class="col-6 col-lg-3"><div class="glass stat-card"><div class="stat-label">Rata-rata</div><div class="stat-value grad-text"><?= $ms($sum['avg_ms']) ?></div></div></div>
-  <div class="col-6 col-lg-3"><div class="glass stat-card"><div class="stat-label">Paling Lambat</div><div class="stat-value warm-text"><?= $ms($sum['max_ms']) ?></div></div></div>
-  <div class="col-6 col-lg-3"><div class="glass stat-card"><div class="stat-label">Query Lambat (≥ <?= SLOW_MS ?> ms)</div><div class="stat-value warm-text"><?= number_format((int) $sum['lambat'], 0, ',', '.') ?></div></div></div>
-</div>
+  .section-title { font-weight: 700; font-size: .95rem; margin: 0; }
+  .seg { display: inline-flex; padding: 3px; background: rgba(30,27,46,.05); border-radius: 12px; gap: 2px; }
+  .seg button { border: 0; background: transparent; padding: 5px 12px; border-radius: 9px; font-size: .8rem; font-weight: 600; color: var(--muted); }
+  .seg button.active { background: #fff; color: var(--purple-700); box-shadow: 0 2px 8px rgba(46,16,101,.1); }
+  .seg button:hover:not(.active) { color: var(--ink); }
 
-<div class="row g-3 mb-3">
-  <div class="col-12 col-lg-5">
-    <div class="glass p-3 h-100">
-      <h6 class="fw-bold mb-3">Perbandingan Mode Index</h6>
-      <?php
-      $on  = $byMode['ON']['avg_ms'] ?? null;
-      $off = $byMode['OFF']['avg_ms'] ?? null;
-      $mx  = max((float) $on, (float) $off, 0.01);
-      foreach (['ON' => $on, 'OFF' => $off] as $m => $v): ?>
-        <div class="mb-3">
-          <div class="d-flex justify-content-between small">
-            <span>Index <b><?= $m ?></b> · <?= (int) ($byMode[$m]['n'] ?? 0) ?> query</span>
-            <span class="mono">rata-rata <?= $ms($v) ?></span>
-          </div>
-          <div class="bar mt-1 <?= $m === 'OFF' ? 'warm' : '' ?>"><span style="width: <?= round((float) $v / $mx * 100, 1) ?>%"></span></div>
-        </div>
-      <?php endforeach; ?>
-      <?php if ($on && $off): ?>
-        <div class="mt-2">Dengan index rata-rata <b class="grad-text fs-5"><?= number_format($off / $on, 1) ?>×</b> lebih cepat.</div>
-      <?php else: ?>
-        <div class="text-secondary small">Buka beberapa halaman dengan mode <b>INDEX ON</b> lalu <b>INDEX OFF</b> untuk melihat perbandingan.</div>
-      <?php endif; ?>
+  .vs-num { font-size: 2.6rem; font-weight: 800; letter-spacing: -.04em; color: var(--on); line-height: 1; }
+  .legend-dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; margin-right: 6px; }
+
+  #logTable tbody tr[data-id] { cursor: pointer; }
+  #logTable th[data-sort] { cursor: pointer; user-select: none; }
+  #logTable th[data-sort]:hover { color: var(--purple-700); }
+  #logTable th .arr { opacity: .35; font-size: .7em; }
+  #logTable th.sorted .arr { opacity: 1; color: var(--purple-600); }
+  .sql-short { max-width: 420px; overflow: hidden; text-overflow: ellipsis; font-family: 'JetBrains Mono', monospace; font-size: .76rem; color: #4b4566; }
+  tr.flash-new td { animation: flash 2.4s ease-out; }
+  @keyframes flash { 0% { background: rgba(124, 58, 237, .16); } 100% { background: transparent; } }
+  .dur-bar { height: 4px; border-radius: 4px; background: rgba(30,27,46,.06); width: 70px; overflow: hidden; margin-top: 3px; }
+  .dur-bar > span { display: block; height: 100%; background: var(--on); }
+  .dur-bar.off > span { background: var(--off); }
+  .search-wrap { position: relative; }
+  .search-wrap .form-control { padding-left: 2.1rem; }
+  .search-wrap::before { content: "⌕"; position: absolute; left: .8rem; top: 50%; transform: translateY(-50%); color: var(--muted); z-index: 2; }
+
+  .offcanvas { --bs-offcanvas-width: min(620px, 100vw); border-left: 0 !important; }
+  .offcanvas-header { background: linear-gradient(125deg, var(--purple-800), var(--purple-500)); color: #fff; }
+  .plan-table td, .plan-table th { font-size: .76rem; }
+  .skeleton { background: linear-gradient(90deg, rgba(30,27,46,.05), rgba(30,27,46,.1), rgba(30,27,46,.05)); background-size: 200% 100%;
+              animation: sk 1.2s infinite; border-radius: 8px; height: 14px; }
+  @keyframes sk { to { background-position: -200% 0; } }
+  .toast-container { z-index: 1090; }
+  .chart-box { position: relative; height: 260px; }
+</style>
+
+<!-- ===== Banner ungu ===== -->
+<section class="mon-banner mb-3">
+  <div class="d-flex flex-wrap justify-content-between align-items-start gap-3 position-relative" style="z-index:1">
+    <div>
+      <div class="d-flex align-items-center gap-2 mb-1 small text-uppercase fw-bold" style="letter-spacing:.08em; opacity:.85">
+        <span class="live-dot" id="liveDot"></span> <span id="liveText">Live nonaktif</span>
+      </div>
+      <h3>Monitor Log Query</h3>
+      <div class="sub mt-1">Bandingkan kecepatan query <b>dengan index</b> vs <b>tanpa index</b> secara langsung. Klik baris log untuk melihat EXPLAIN.</div>
+    </div>
+    <div class="glass-dark p-2 d-flex flex-wrap gap-2 align-items-center">
+      <div class="form-check form-switch m-0 ps-5 pe-1">
+        <input class="form-check-input" type="checkbox" role="switch" id="liveToggle">
+        <label class="form-check-label small fw-semibold" for="liveToggle">Live</label>
+      </div>
+      <select class="form-select form-select-sm w-auto" id="interval" title="Interval refresh">
+        <option value="2000">2 dtk</option><option value="5000" selected>5 dtk</option><option value="10000">10 dtk</option>
+      </select>
+      <button class="btn btn-sm btn-ghost" id="btnRefresh" title="Muat ulang data">↻ Refresh</button>
     </div>
   </div>
-  <div class="col-12 col-lg-7">
-    <div class="glass h-100">
-      <div class="p-3 pb-0"><h6 class="fw-bold">Rata-rata per Halaman</h6></div>
-      <div class="table-responsive">
-        <table class="table table-sm">
-          <thead><tr><th>Halaman</th><th>Query</th><th>Index ON</th><th>Index OFF</th><th>Maks</th></tr></thead>
-          <tbody>
-          <?php foreach ($byPage as $p): ?>
-            <tr>
-              <td><a href="<?= e($url(['halaman' => $p['halaman']])) ?>" class="link-info"><?= e($p['halaman']) ?></a></td>
-              <td><?= (int) $p['n'] ?></td>
-              <td class="grad-text fw-bold"><?= $ms($p['avg_on']) ?></td>
-              <td class="warm-text fw-bold"><?= $ms($p['avg_off']) ?></td>
-              <td class="mono"><?= $ms($p['max_ms']) ?></td>
-            </tr>
-          <?php endforeach; ?>
-          </tbody>
-        </table>
+  <div class="d-flex flex-wrap gap-2 align-items-center mt-3 position-relative" style="z-index:1">
+    <div class="glass-dark p-1 d-flex gap-1 align-items-center">
+      <select class="form-select form-select-sm w-auto border-0" id="rounds" title="Jumlah putaran">
+        <option value="1">1 putaran</option><option value="3" selected>3 putaran</option><option value="5">5 putaran</option>
+      </select>
+      <button class="btn btn-sm btn-light-solid px-3" id="btnBench">⚡ Jalankan Uji Banding</button>
+    </div>
+    <button class="btn btn-sm btn-ghost" id="btnExport">⇩ Export CSV</button>
+    <button class="btn btn-sm btn-ghost" data-bs-toggle="modal" data-bs-target="#clearModal">✕ Kosongkan Log</button>
+    <span class="ms-auto small" style="opacity:.8">Mode saat ini: <b id="curMode">–</b> · diperbarui <span id="updatedAt">–</span></span>
+  </div>
+</section>
+
+<div id="notReady" class="glass p-4 mb-3 d-none">
+  Tabel <code>query_log</code> belum ada. Jalankan <code>database/migrations/001_query_log.sql</code>
+  (di VM: <code>sudo bash deploy/update.sh</code>).
+</div>
+
+<!-- ===== KPI ===== -->
+<div class="row g-3 mb-3">
+  <div class="col-6 col-lg"><div class="glass kpi"><div class="stat-label">Total Query</div><div class="stat-value" data-kpi="total">–</div><div class="hint" data-kpi="total_hint">&nbsp;</div></div></div>
+  <div class="col-6 col-lg"><div class="glass kpi kpi-accent"><div class="stat-label">Rata-rata · Index ON</div><div class="stat-value grad-text" data-kpi="on">–</div><div class="hint" data-kpi="on_hint">&nbsp;</div></div></div>
+  <div class="col-6 col-lg"><div class="glass kpi kpi-warm"><div class="stat-label">Rata-rata · Index OFF</div><div class="stat-value warm-text" data-kpi="off">–</div><div class="hint" data-kpi="off_hint">&nbsp;</div></div></div>
+  <div class="col-6 col-lg"><div class="glass kpi"><div class="stat-label">Paling Lambat</div><div class="stat-value" data-kpi="max">–</div><div class="hint">durasi maksimum</div></div></div>
+  <div class="col-12 col-lg"><div class="glass kpi"><div class="stat-label">Query Lambat (≥ <?= SLOW_MS ?> ms)</div><div class="stat-value warm-text" data-kpi="slow">–</div><div class="hint" data-kpi="slow_hint">&nbsp;</div></div></div>
+</div>
+
+<!-- ===== Grafik ===== -->
+<div class="row g-3 mb-3">
+  <div class="col-12 col-xl-8">
+    <div class="glass p-3 h-100">
+      <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+        <div>
+          <h6 class="section-title">Timeline Durasi Query</h6>
+          <div class="small text-secondary">150 query terakhir · garis putus-putus = batas lambat <?= SLOW_MS ?> ms · klik titik untuk detail</div>
+        </div>
+        <div class="seg" id="scaleSeg"><button data-v="linear" class="active">Linear</button><button data-v="logarithmic">Log</button></div>
+      </div>
+      <div class="chart-box"><canvas id="chTimeline"></canvas></div>
+    </div>
+  </div>
+  <div class="col-12 col-xl-4">
+    <div class="glass p-3 h-100 d-flex flex-column">
+      <h6 class="section-title mb-3">Perbandingan Index</h6>
+      <div class="text-center mb-3">
+        <div class="vs-num" id="speedup">–</div>
+        <div class="small text-secondary mt-1" id="speedupText">Buka halaman dengan mode ON lalu OFF, atau jalankan uji banding.</div>
+      </div>
+      <div id="modeBars"></div>
+      <div class="mt-auto pt-2">
+        <div class="small fw-semibold text-secondary mb-1">Sebaran durasi (jumlah query)</div>
+        <div style="height:130px; position:relative"><canvas id="chDist"></canvas></div>
       </div>
     </div>
   </div>
 </div>
 
-<div class="glass">
-  <div class="p-3 d-flex flex-wrap gap-2 align-items-center justify-content-between">
-    <h6 class="fw-bold m-0">100 Query Terakhir <?= $halaman ? '· ' . e($halaman) : '' ?></h6>
-    <div class="d-flex flex-wrap gap-1">
-      <?php foreach (['semua' => 'Semua', 'lambat' => '🐢 Lambat', 'ON' => 'Index ON', 'OFF' => 'Index OFF'] as $k => $l): ?>
-        <a href="<?= e($url(['f' => $k])) ?>" class="btn btn-sm <?= $filter === $k ? 'btn-grad' : 'btn-glass' ?>"><?= $l ?></a>
-      <?php endforeach; ?>
-      <?php if ($halaman): ?><a href="<?= e($url(['halaman' => ''])) ?>" class="btn btn-sm btn-glass">✕ <?= e($halaman) ?></a><?php endif; ?>
+<div class="row g-3 mb-3">
+  <div class="col-12 col-lg-7">
+    <div class="glass p-3 h-100">
+      <div class="d-flex justify-content-between align-items-center gap-2 mb-2">
+        <div>
+          <h6 class="section-title">Rata-rata per Halaman</h6>
+          <div class="small text-secondary">Klik batang untuk memfilter log berdasarkan halaman</div>
+        </div>
+        <div class="small text-nowrap"><span class="legend-dot" style="background:var(--on)"></span>ON <span class="legend-dot ms-2" style="background:var(--off)"></span>OFF</div>
+      </div>
+      <div class="chart-box"><canvas id="chPages"></canvas></div>
     </div>
   </div>
-  <div class="table-responsive">
-    <table class="table table-sm table-hover">
-      <thead><tr><th>Waktu</th><th>Halaman</th><th>Durasi</th><th>Baris</th><th>Index</th><th>IP</th><th>SQL</th></tr></thead>
-      <tbody>
-      <?php if (!$logs): ?><tr><td colspan="7" class="text-center text-secondary py-4">Belum ada log.</td></tr><?php endif; ?>
-      <?php foreach ($logs as $l): $slow = $l['durasi_ms'] >= SLOW_MS; ?>
-        <tr class="<?= $slow ? 'row-slow' : '' ?>">
-          <td class="mono small"><?= e(substr($l['waktu'], 11)) ?></td>
-          <td><?= e($l['halaman']) ?></td>
-          <td class="fw-bold <?= $slow ? 'warm-text' : 'grad-text' ?>"><?= $ms($l['durasi_ms']) ?></td>
-          <td class="mono"><?= number_format((int) $l['jumlah_baris'], 0, ',', '.') ?></td>
-          <td><span class="chip <?= $l['mode_index'] === 'ON' ? 'chip-Aktif' : 'chip-Cuti' ?>"><?= $l['mode_index'] ?></span></td>
-          <td class="mono small text-secondary"><?= e($l['ip']) ?></td>
-          <td style="white-space:normal; min-width:320px"><pre class="sql"><?= e($l['sql_text']) ?><?= $l['params'] !== '[]' ? "\n-- " . e($l['params']) : '' ?></pre></td>
+  <div class="col-12 col-lg-5">
+    <div class="glass h-100">
+      <div class="p-3 pb-2 d-flex justify-content-between align-items-center">
+        <h6 class="section-title">Hasil Uji Banding</h6>
+        <span class="small text-secondary" id="benchMeta">belum dijalankan</span>
+      </div>
+      <div class="px-3 pb-3" id="benchBox">
+        <div class="text-secondary small">Klik <b>⚡ Jalankan Uji Banding</b> di banner untuk menjalankan 6 query uji,
+          masing-masing <b class="grad-text">dengan index</b> dan <b class="warm-text">tanpa index</b>. Hasilnya otomatis masuk ke log (halaman <code>benchmark</code>).</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===== Tabel log ===== -->
+<div class="glass mb-3">
+  <div class="p-3 d-flex flex-wrap gap-2 align-items-center">
+    <h6 class="section-title me-2">Log Query <span class="text-secondary fw-normal small" id="logCount"></span></h6>
+    <div class="seg" id="modeSeg">
+      <button data-v="semua" class="active">Semua</button><button data-v="ON">Index ON</button><button data-v="OFF">Index OFF</button><button data-v="lambat">🐢 Lambat</button>
+    </div>
+    <select class="form-select form-select-sm w-auto" id="pageSel"><option value="">Semua halaman</option></select>
+    <div class="search-wrap flex-grow-1" style="min-width:200px; max-width:340px">
+      <input type="search" class="form-control form-control-sm" id="search" placeholder="Cari SQL, parameter, atau IP…">
+    </div>
+    <select class="form-select form-select-sm w-auto ms-auto" id="limitSel">
+      <option value="50">50 baris</option><option value="100" selected>100 baris</option><option value="250">250 baris</option><option value="500">500 baris</option>
+    </select>
+  </div>
+  <div class="table-responsive" style="max-height: 560px">
+    <table class="table table-sm table-hover" id="logTable">
+      <thead class="sticky-top">
+        <tr>
+          <th data-sort="id" class="sorted">Waktu <span class="arr">▼</span></th>
+          <th data-sort="halaman">Halaman <span class="arr">▲▼</span></th>
+          <th data-sort="durasi_ms">Durasi <span class="arr">▲▼</span></th>
+          <th data-sort="jumlah_baris">Baris <span class="arr">▲▼</span></th>
+          <th data-sort="mode_index">Index <span class="arr">▲▼</span></th>
+          <th>IP</th>
+          <th>SQL</th>
         </tr>
-      <?php endforeach; ?>
+      </thead>
+      <tbody id="logBody">
+        <?php for ($i = 0; $i < 6; $i++): ?><tr><td colspan="7"><div class="skeleton"></div></td></tr><?php endfor; ?>
       </tbody>
     </table>
   </div>
 </div>
-<?php endif; ?>
 
-<script>
-  const box = document.getElementById('auto');
-  let on = false;
-  try { on = localStorage.getItem('autoRefresh') === '1'; } catch (e) {}
-  if (box) {
-    box.checked = on;
-    box.addEventListener('change', () => { try { localStorage.setItem('autoRefresh', box.checked ? '1' : '0'); } catch (e) {} if (box.checked) location.reload(); });
-    if (on) setTimeout(() => location.reload(), 5000);
-  }
-</script>
-<?php require __DIR__ . '/partials/footer.php'; ?>
+<!-- ===== Detail log (offcanvas) ===== -->
+<div class="offcanvas offcanvas-end" tabindex="-1" id="detail">
+  <div class="offcanvas-header">
+    <div>
+      <div class="small text-uppercase fw-bold" style="opacity:.8; letter-spacing:.06em">Detail Query</div>
+      <h5 class="offcanvas-title fw-bold" id="detailTitle">–</h5>
+    </div>
+    <button type="button" class="btn-close btn-close-white" data-bs-dismiss="offcanvas"></button>
+  </div>
+  <div class="offcanvas-body" id="detailBody"></div>
+</div>
+
+<!-- ===== Modal konfirmasi kosongkan ===== -->
+<div class="modal fade" id="clearModal" tabindex="-1">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content border-0" style="border-radius:18px">
+      <div class="modal-body p-4">
+        <h5 class="fw-bold">Kosongkan semua log?</h5>
+        <p class="text-secondary mb-0">Seluruh isi tabel <code>query_log</code> akan dihapus. Tindakan ini tidak bisa dibatalkan.</p>
+      </div>
+      <div class="modal-footer border-0 pt-0">
+        <button class="btn btn-glass" data-bs-dismiss="modal">Batal</button>
+        <button class="btn btn-warm" id="btnClear">Ya, kosongkan</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast-container position-fixed bottom-0 end-0 p-3" id="toasts"></div>
+
+<?php
+$csrf   = json_encode(csrf_token());
+$slowMs = (int) SLOW_MS;
+$pageScripts = <<<HTML
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<script>window.MON = { csrf: $csrf, slow: $slowMs, api: 'monitor_api.php' };</script>
+<script src="assets/monitor.js?v=1"></script>
+HTML;
+require __DIR__ . '/partials/footer.php';
